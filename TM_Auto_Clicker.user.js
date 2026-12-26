@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         TM Auto Clicker (gcp.giftee.biz + x.com)
 // @namespace    https://example.local/
-// @version      1.0.12
-// @description  Auto click with debug + safety for gcp.giftee.biz, x.com OAuth2, and api.x.com OAuth. GCP special campaign "抽選する" support.
+// @version      1.0.15
+// @description  Auto click with debug + safety for GCP, X OAuth2, legacy OAuth, ShuttleRock, and Rakusta.
 // @match        https://gcp.giftee.biz/*
 // @match        https://x.com/*
 // @match        https://api.x.com/oauth/authorize*
@@ -10,9 +10,9 @@
 // @match        https://x.rakusta.net/*
 // @run-at       document-idle
 // @grant        none
-// ==/UserScript==
 // @updateURL    https://github.com/myhomeayu/TM_Auto_Clicker/raw/main/TM_Auto_Clicker.user.js
 // @downloadURL  https://github.com/myhomeayu/TM_Auto_Clicker/raw/main/TM_Auto_Clicker.user.js
+// ==/UserScript==
 
 (() => {
   'use strict';
@@ -50,6 +50,9 @@
   const SC_BASE_PATH_RE = /^\/[^/]+\/[^/]+\/?$/;
   // BBF
   const BBF_AUTOSCROLL_GUARD_PREFIX = 'tm_bbf_autoscroll_done:';
+  const BBF_DRAW_GUARD_PREFIX = 'tm_bbf_draw_clicked:';
+  const BBF_DRAW_DELAY_MS = 1000;
+  const BBF_DRAW_POLL_MS = 250;
   // Rakusta
   const RAKUSTA_GUARD_PREFIX = 'tm_autoclick_rakusta:';
   const RAKUSTA_LOADING_GUARD_PREFIX = 'tm_rakusta_loading_clicked:';
@@ -62,8 +65,12 @@
   const MAX_DUMP_CANDIDATES = 10;
 
   const X_TEXT_MATCHERS = [
+    'アプリを承認',
+    'アプリを認証',
+    '連携アプリを認証',
     'アプリにアクセスを許可',
     'Authorize app',
+    'Authorize App',
     'Allow',
     '許可',
     'Authorize'
@@ -635,7 +642,7 @@
   // ==============================
   // Phase: X OAuth2
   // ==============================
-  // X OAuth2 uses its own persistent watcher; other site handlers are unchanged.
+  // X OAuth2 watches the actual authorization button, not unrelated page activity.
   let xOAuthController = null;
   function runXOAuthPhase() {
     if (xOAuthController) xOAuthController.stop();
@@ -650,12 +657,8 @@
     let stopped = false;
     let attempts = 0;
     let clickedAt = 0;
-    let lastMutation = Date.now();
-    let lastResource = Date.now();
     let candidate = null;
     let candidateSince = Date.now();
-    let observer;
-    let resourceObserver;
     let timer;
     state.guardKey = guardKey;
     state.phase = `${label}:waiting`;
@@ -667,8 +670,6 @@
     function stop() {
       stopped = true;
       clearInterval(timer);
-      if (observer) observer.disconnect();
-      if (resourceObserver) resourceObserver.disconnect();
       window.removeEventListener('pagehide', onPageHide);
       state.observerActive = false;
     }
@@ -684,17 +685,20 @@
       stop();
     }
     function findButton() {
-      const els = Array.from(document.querySelectorAll('button, div[role="button"], a[role="button"]'));
+      const els = Array.from(document.querySelectorAll('button, [role="button"], input[type="submit"]'));
       state.lastCandidateCount = els.length;
-      // Exact labels only: never match a cancel/help button containing "許可".
-      const labels = ['アプリにアクセスを許可', 'Authorize app', 'Authorize App', 'Allow', '許可', 'Authorize'];
-      for (const text of labels) {
-        const el = els.find((item) =>
-          normalizeText(item.innerText || item.textContent || '') === text &&
-          item.isConnected && getElementIssues(item).length === 0 &&
-          !item.closest('[inert], [aria-disabled="true"]') &&
-          window.getComputedStyle(item).pointerEvents !== 'none');
-        if (el) return el;
+      // Exact labels only: do not click Cancel or similarly worded help controls.
+      for (const text of X_TEXT_MATCHERS) {
+        const matches = els.filter((item) => {
+          const name = normalizeText(item.innerText || item.value ||
+            item.getAttribute('aria-label') || item.textContent || '');
+          return name === text &&
+            item.isConnected && getElementIssues(item).length === 0 &&
+            !item.closest('[inert], [aria-disabled="true"], [disabled]') &&
+            window.getComputedStyle(item).pointerEvents !== 'none';
+        });
+        if (matches.length === 1) return matches[0];
+        if (matches.length > 1) return null;
       }
       return null;
     }
@@ -725,10 +729,14 @@
           candidate = el;
           candidateSince = now;
         }
-        if (!el || document.readyState !== 'complete') return;
-        // Resource timing signals completed requests, not ALL in-flight traffic.
-        // Background X traffic can continue indefinitely; readiness is heuristic.
-        if (now - Math.max(lastMutation, lastResource, candidateSince) < STABLE_MS) return;
+        if (!el || document.readyState === 'loading') {
+          state.phase = `${label}:waiting_button`;
+          return;
+        }
+        // Background X requests and unrelated DOM updates must not block approval.
+        // The same enabled and visible target must persist for one second.
+        state.phase = `${label}:button_found`;
+        if (now - candidateSince < STABLE_MS) return;
         el.scrollIntoView({ block: 'center', inline: 'nearest' });
         const rect = el.getBoundingClientRect();
         const top = document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2);
@@ -746,14 +754,6 @@
         warn(`${label}:`, state.lastError);
       }
     }
-    observer = new MutationObserver(() => { lastMutation = Date.now(); });
-    observer.observe(document.documentElement, {
-      subtree: true, childList: true, attributes: true, characterData: true
-    });
-    try {
-      resourceObserver = new PerformanceObserver(() => { lastResource = Date.now(); });
-      resourceObserver.observe({ type: 'resource', buffered: false });
-    } catch (_) { /* Resource timing unavailable: use DOM and load checks. */ }
     state.observerActive = true;
     xOAuthController = { stop };
     window.addEventListener('pagehide', onPageHide);
@@ -1217,13 +1217,12 @@
   }
 
   // ==============================
-  // Phase: BBF Auto Scroll
+  // Phase: BBF Auto Scroll + Draw
   // ==============================
   function runBbfAutoScroll() {
     const label = 'BBF_AUTOSCROLL';
-    const guardKey = `${BBF_AUTOSCROLL_GUARD_PREFIX}${location.pathname}${location.search}`;
-    state.phase = `${label}:init`;
-    state.guardKey = guardKey;
+    const guardKey = getGuardKey(BBF_AUTOSCROLL_GUARD_PREFIX);
+    const startUrl = location.href;
 
     if (sessionStorage.getItem(guardKey)) {
       log(`${label}: skip (guard hit)`);
@@ -1231,12 +1230,13 @@
     }
 
     const doScroll = () => {
+      if (location.href !== startUrl || !document.body) return;
       log(`${label}: start`);
       window.scrollTo(0, document.body.scrollHeight);
       setTimeout(() => {
+        if (location.href !== startUrl || !document.body) return;
         window.scrollTo(0, document.body.scrollHeight);
         sessionStorage.setItem(guardKey, '1');
-        state.phase = `${label}:done`;
         log(`${label}: done`);
       }, 500);
     };
@@ -1247,6 +1247,139 @@
     }
 
     window.addEventListener('load', doScroll, { once: true });
+  }
+
+  let bbfDrawController = null;
+  function runBbfDrawPhase() {
+    if (bbfDrawController) bbfDrawController.stop();
+    const label = 'BBF_DRAW';
+    const startUrl = location.href;
+    const guardKey = getGuardKey(BBF_DRAW_GUARD_PREFIX);
+    const startedAt = Date.now();
+    let candidate = null;
+    let candidateSince = startedAt;
+    let timer;
+    let stopped = false;
+    let lastLogPhase = '';
+
+    state.phase = `${label}:waiting_button`;
+    state.guardKey = guardKey;
+
+    function stop() {
+      stopped = true;
+      clearInterval(timer);
+      window.removeEventListener('pagehide', stop);
+      state.observerActive = false;
+    }
+
+    function reportPhase(phase, message) {
+      state.phase = `${label}:${phase}`;
+      if (lastLogPhase === phase) return;
+      lastLogPhase = phase;
+      log(`${label}: ${message}`);
+    }
+
+    function findButton() {
+      const named = Array.from(document.querySelectorAll('div.button-block__button'))
+        .filter((el) => {
+          const name = normalizeText(el.innerText || el.textContent || '').replace(/\s+/g, '');
+          return name === '抽選はこちら！' || name === '抽選はこちら!';
+        });
+      const matches = named.filter((el) =>
+        el.isConnected && getElementIssues(el).length === 0 &&
+        // ShuttleRock renders enabled DIV wrappers as disabled="false".
+        // Ignore that custom false marker, while still honoring actual native
+        // disabled controls, inert ancestors, ARIA disabled and other markers.
+        !el.closest('[inert], [aria-disabled="true"], :disabled, [disabled]:not(div[disabled="false" i])') &&
+        window.getComputedStyle(el).pointerEvents !== 'none');
+      state.lastCandidateCount = matches.length;
+      if (matches.length === 1) return matches[0];
+      if (matches.length > 1) reportPhase('ambiguous', '複数の抽選ボタンが見つかったため待機');
+      else if (named.length) reportPhase('unavailable', '抽選ボタンを検出したが、非表示または操作不可');
+      else reportPhase('waiting_button', '抽選ボタンの表示を待機');
+      return null;
+    }
+
+    function hasBlockingModal(el) {
+      return Array.from(document.querySelectorAll('dialog[open], [role="dialog"][aria-modal="true"]'))
+        .some((modal) => !modal.contains(el) && getElementIssues(modal).length === 0);
+    }
+
+    function tick() {
+      if (stopped) return;
+      try {
+        if (location.href !== startUrl) {
+          state.phase = `${label}:route_changed`;
+          stop();
+          return;
+        }
+        if (sessionStorage.getItem(guardKey)) {
+          reportPhase('guarded', 'このURLでは抽選クリック済み。重複防止のため停止');
+          stop();
+          return;
+        }
+        const now = Date.now();
+        if (now - startedAt >= OBSERVER_TIMEOUT_MS) {
+          state.phase = `${label}:timeout`;
+          info(`${label}: no unique enabled draw button found.`);
+          stop();
+          return;
+        }
+        const el = findButton();
+        if (el !== candidate) {
+          candidate = el;
+          candidateSince = now;
+        }
+        if (!el) return;
+        // Keep ordinary scrolling independent from activation. The actual DIV
+        // accepts HTMLElement.click() even when its center is not hit-testable.
+        // Never perform a click behind a visible modal or on a disabled target.
+        if (hasBlockingModal(el)) {
+          reportPhase('modal_open', 'モーダルが閉じるまで待機');
+          candidateSince = now;
+          return;
+        }
+        reportPhase('button_found', '抽選ボタンを検出。1秒後に直接click()');
+        if (now - candidateSince < BBF_DRAW_DELAY_MS) return;
+        if (findButton() !== el || hasBlockingModal(el)) return;
+        // Set the dedicated draw guard first; do not enter the same draw repeatedly.
+        sessionStorage.setItem(guardKey, Date.now().toString());
+        state.phase = `${label}:click`;
+        state.attempts = 1;
+        state.lastFoundLabel = normalizeText(el.innerText || el.textContent || '');
+        try {
+          el.click();
+          state.phase = `${label}:done`;
+          info(`${label}: click dispatched (抽選はこちら！).`);
+        } catch (e) {
+          sessionStorage.removeItem(guardKey);
+          throw e;
+        } finally {
+          stop();
+        }
+      } catch (e) {
+        state.phase = `${label}:error`;
+        state.lastError = e.message || String(e);
+        warn(`${label}:`, state.lastError);
+        stop();
+      }
+    }
+
+    bbfDrawController = { stop };
+    state.observerActive = true;
+    window.addEventListener('pagehide', stop);
+    timer = setInterval(tick, BBF_DRAW_POLL_MS);
+    tick();
+  }
+
+  function installBbfRouteWatcher() {
+    if (location.host !== 'bbf.shuttlerock.com') return;
+    let previousUrl = location.href;
+    setInterval(() => {
+      if (location.href === previousUrl) return;
+      previousUrl = location.href;
+      main(false);
+    }, BBF_DRAW_POLL_MS);
   }
 
   // ==============================
@@ -1332,6 +1465,7 @@
 
       if (host === 'bbf.shuttlerock.com') {
         runBbfAutoScroll();
+        runBbfDrawPhase();
         return;
       }
 
@@ -1365,6 +1499,7 @@
   }
 
   installRakustaRouteWatcher();
+  installBbfRouteWatcher();
   if (location.host === 'x.com') {
     let previousXUrl = location.href;
     setInterval(() => {
