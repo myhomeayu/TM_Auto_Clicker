@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         TM Auto Clicker (gcp.giftee.biz + x.com)
 // @namespace    https://example.local/
-// @version      1.0.16
+// @version      1.0.18
 // @description  Auto click with debug + safety for GCP, X OAuth2, legacy OAuth, ShuttleRock, and Rakusta.
 // @match        https://gcp.giftee.biz/*
 // @match        https://x.com/*
@@ -61,7 +61,7 @@
   const RAKUSTA_DELAY_MS = 1000;
   const RAKUSTA_LINK_OPEN_DELAY_MS = 0;
   const RAKUSTA_LINK_CLIPBOARD_RETRY_MS = 100;
-  const RAKUSTA_LINK_CLIPBOARD_MAX_RETRIES = 10;
+  const RAKUSTA_LINK_CLIPBOARD_MAX_RETRIES = 30;
   const RAKUSTA_ROUTE_POLL_MS = 250;
 
   const OBSERVER_TIMEOUT_MS = 60000;
@@ -1084,6 +1084,21 @@
     const guardKey = getGuardKey(RAKUSTA_GUARD_PREFIX);
     const linkGuardKey = `${RAKUSTA_LINK_GUARD_PREFIX}${location.pathname}${location.search}`;
     state.guardKey = guardKey;
+
+    // The link guard lives in localStorage (not sessionStorage) so a
+    // campaign whose link was already opened does not repeat the link
+    // step in every new tab; new tabs go straight to the lottery entry.
+    const getLinkGuard = () => {
+      try {
+        return localStorage.getItem(linkGuardKey) || sessionStorage.getItem(linkGuardKey);
+      } catch (e) {
+        return sessionStorage.getItem(linkGuardKey);
+      }
+    };
+    const setLinkGuard = () => {
+      try { localStorage.setItem(linkGuardKey, Date.now().toString()); } catch (e) {}
+      try { sessionStorage.setItem(linkGuardKey, Date.now().toString()); } catch (e) {}
+    };
     // NOTE: no early return on the entry guard here. The "リンクを開く"
     // step must still run on pages where the lottery entry was already
     // clicked (e.g. by an older script version). The entry guard is
@@ -1142,7 +1157,7 @@
     // click it BEFORE the lottery entry. Clicking it copies the target
     // URL to the clipboard; the script then opens that copied URL as-is.
     const findAction = () => {
-      if (!sessionStorage.getItem(linkGuardKey)) {
+      if (!getLinkGuard()) {
         const linkResult = findRakustaLinkTarget();
         if (linkResult.mode === 'ambiguous') {
           if (!linkAmbiguousLogged) {
@@ -1215,44 +1230,45 @@
       return result.target;
     };
 
-    const openCopiedUrlAfterLink = async () => {
+    const readClipboardText = async () => {
+      try {
+        return await navigator.clipboard.readText();
+      } catch (e) {
+        return null;
+      }
+    };
+
+    // Returns true when navigation to the copied URL was started.
+    const openCopiedUrlAfterLink = async (baseline) => {
       await new Promise((resolve) => setTimeout(resolve, RAKUSTA_LINK_OPEN_DELAY_MS));
 
-      if (`${location.pathname}${location.search}` !== phaseUrl) {
-        info(`${label}: route changed after link click. skip opening copied URL.`);
-        return;
-      }
-
-      let clipboardText = '';
-      try {
-        clipboardText = await navigator.clipboard.readText();
-      } catch (e) {
-        warn(`${label}: clipboard read failed. open the copied URL manually.`, e);
-        state.phase = `${label}:link_clipboard_failed`;
-        return;
-      }
-
-      // The copy may land a moment after the click. Start reading
-      // immediately (0s wait), then retry briefly until a URL appears.
-      let match = (clipboardText || '').match(/https?:\/\/[^\s]+/);
-      for (let i = 0; !match && i < RAKUSTA_LINK_CLIPBOARD_MAX_RETRIES; i++) {
-        await new Promise((resolve) => setTimeout(resolve, RAKUSTA_LINK_CLIPBOARD_RETRY_MS));
-        try {
-          clipboardText = await navigator.clipboard.readText();
-        } catch (e) {
-          break;
+      // Start reading immediately (0s fixed wait). The site's copy can
+      // land a moment after the click, and a failed copy would leave a
+      // stale URL in the clipboard. Poll until the clipboard holds a
+      // URL whose text differs from the pre-click content.
+      for (let i = 0; i < RAKUSTA_LINK_CLIPBOARD_MAX_RETRIES; i++) {
+        if (`${location.pathname}${location.search}` !== phaseUrl) {
+          info(`${label}: route changed after link click. skip opening copied URL.`);
+          return true;
         }
-        match = (clipboardText || '').match(/https?:\/\/[^\s]+/);
-      }
-      if (!match) {
-        warn(`${label}: no URL found in clipboard. skip opening.`);
-        state.phase = `${label}:link_no_url`;
-        return;
+
+        const text = await readClipboardText();
+        if (text) {
+          const match = text.match(/https?:\/\/[^\s]+/);
+          if (match && text !== baseline) {
+            info(`${label}: opening copied URL`, { url: match[0] });
+            state.phase = `${label}:link_open_url`;
+            location.assign(match[0]);
+            return true;
+          }
+        }
+
+        await new Promise((resolve) => setTimeout(resolve, RAKUSTA_LINK_CLIPBOARD_RETRY_MS));
       }
 
-      info(`${label}: opening copied URL`, { url: match[0] });
-      state.phase = `${label}:link_open_url`;
-      location.assign(match[0]);
+      warn(`${label}: clipboard did not change to a new URL after link click. skip opening.`);
+      state.phase = `${label}:link_no_url`;
+      return false;
     };
 
     const scheduleClick = () => {
@@ -1276,12 +1292,21 @@
         }
 
         if (result.kind === 'link') {
-          sessionStorage.setItem(linkGuardKey, Date.now().toString());
+          setLinkGuard();
           state.phase = `${label}:link_click`;
-          clickWithFallback(result.target).then((ok) => {
-            info(`${label}: "リンクを開く" clicked first. success=${ok}`);
-            state.phase = `${label}:link_done`;
-            if (ok) openCopiedUrlAfterLink();
+          readClipboardText().then((baseline) => {
+            clickWithFallback(result.target).then(async (ok) => {
+              info(`${label}: "リンクを開く" clicked first. success=${ok}`);
+              state.phase = `${label}:link_done`;
+              const navigated = ok ? await openCopiedUrlAfterLink(baseline) : false;
+              if (!navigated) {
+                // Still on the campaign page (the copied URL could not
+                // be opened): continue with the lottery entry instead
+                // of stalling here.
+                info(`${label}: continuing to lottery entry on the same page.`);
+                scheduleClick();
+              }
+            });
           });
           return;
         }
