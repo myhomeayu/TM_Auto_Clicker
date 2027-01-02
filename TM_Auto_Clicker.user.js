@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         TM Auto Clicker (gcp.giftee.biz + x.com)
 // @namespace    https://example.local/
-// @version      1.0.15
+// @version      1.0.16
 // @description  Auto click with debug + safety for GCP, X OAuth2, legacy OAuth, ShuttleRock, and Rakusta.
 // @match        https://gcp.giftee.biz/*
 // @match        https://x.com/*
@@ -56,8 +56,12 @@
   // Rakusta
   const RAKUSTA_GUARD_PREFIX = 'tm_autoclick_rakusta:';
   const RAKUSTA_LOADING_GUARD_PREFIX = 'tm_rakusta_loading_clicked:';
+  const RAKUSTA_LINK_GUARD_PREFIX = 'tm_rakusta_link_clicked:';
   const RAKUSTA_PATH_PREFIX = '/campaign/';
   const RAKUSTA_DELAY_MS = 1000;
+  const RAKUSTA_LINK_OPEN_DELAY_MS = 0;
+  const RAKUSTA_LINK_CLIPBOARD_RETRY_MS = 100;
+  const RAKUSTA_LINK_CLIPBOARD_MAX_RETRIES = 10;
   const RAKUSTA_ROUTE_POLL_MS = 250;
 
   const OBSERVER_TIMEOUT_MS = 60000;
@@ -1042,19 +1046,51 @@
     });
   }
 
+  function findRakustaLinkTarget() {
+    const clickableSelector = 'a, button, [role="button"]';
+    const clickable = Array.from(document.querySelectorAll(clickableSelector));
+
+    const fromSpan = Array.from(document.querySelectorAll('span'))
+      .map((span) => {
+        const text = normalizeText(span.innerText || span.textContent || '');
+        if (!text.includes('リンクを開く')) return null;
+        return span.closest(clickableSelector);
+      })
+      .filter(Boolean);
+
+    const fromClickable = clickable.filter((el) => {
+      const text = normalizeText(el.innerText || el.textContent || '');
+      return text.includes('リンクを開く');
+    });
+
+    const merged = Array.from(new Set(fromSpan.concat(fromClickable)));
+    const filtered = merged
+      .filter((el) => !el.closest('footer'))
+      .filter((el) => getElementIssues(el).length === 0);
+
+    const mainFiltered = filtered.filter((el) => !!el.closest('main'));
+    const candidates = mainFiltered.length > 0 ? mainFiltered : filtered;
+
+    if (candidates.length === 1) return { target: candidates[0], mode: 'single', candidates };
+    if (candidates.length > 1) return { target: null, mode: 'ambiguous', candidates };
+    return { target: null, mode: 'none', candidates: [] };
+  }
+
   function runRakustaPhase() {
     const label = 'RAKUSTA';
     state.phase = `${label}:init`;
 
     const phaseUrl = `${location.pathname}${location.search}`;
     const guardKey = getGuardKey(RAKUSTA_GUARD_PREFIX);
+    const linkGuardKey = `${RAKUSTA_LINK_GUARD_PREFIX}${location.pathname}${location.search}`;
     state.guardKey = guardKey;
-    if (sessionStorage.getItem(guardKey)) {
-      log(`${label}: guard skip`);
-      return;
-    }
+    // NOTE: no early return on the entry guard here. The "リンクを開く"
+    // step must still run on pages where the lottery entry was already
+    // clicked (e.g. by an older script version). The entry guard is
+    // enforced inside findAction/scheduleClick for entry clicks only.
 
     let ambiguousLogged = false;
+    let linkAmbiguousLogged = false;
 
     const classifyRakustaEntryText = (text) => {
       if (!text) return null;
@@ -1102,12 +1138,50 @@
       return { target: null, matchType: null, mode: 'none', candidates: filtered };
     };
 
+    // User rule (2027-01-02): when the page has a "リンクを開く" step,
+    // click it BEFORE the lottery entry. Clicking it copies the target
+    // URL to the clipboard; the script then opens that copied URL as-is.
+    const findAction = () => {
+      if (!sessionStorage.getItem(linkGuardKey)) {
+        const linkResult = findRakustaLinkTarget();
+        if (linkResult.mode === 'ambiguous') {
+          if (!linkAmbiguousLogged) {
+            const snippets = (linkResult.candidates || []).slice(0, 5).map((el) =>
+              truncateText(normalizeText(el.innerText || el.textContent || ''), 20)
+            );
+            log(`${label}: multiple "リンクを開く" candidates found. suppress auto click for safety`, {
+              count: linkResult.candidates.length,
+              snippets
+            });
+            linkAmbiguousLogged = true;
+          }
+          return { target: null, kind: null, mode: 'ambiguous_link', candidates: [] };
+        }
+        linkAmbiguousLogged = false;
+        if (linkResult.target) {
+          state.lastCandidateCount = 1;
+          return { target: linkResult.target, kind: 'link', mode: 'single', candidates: linkResult.candidates };
+        }
+      }
+
+      if (sessionStorage.getItem(guardKey)) {
+        log(`${label}: guard skip (entry already clicked)`);
+        return { target: null, kind: null, mode: 'guarded', candidates: [] };
+      }
+
+      const entry = findEntryResult();
+      if (!entry.target) return entry;
+      return { target: entry.target, kind: 'entry', matchType: entry.matchType, mode: entry.mode, candidates: entry.candidates };
+    };
+
     const findFn = () => {
       // This observer can survive a client-side transition to /loading.
       // Leave result-button handling to runRakustaLoadingPhase in that case.
       if (`${location.pathname}${location.search}` !== phaseUrl) return null;
 
-      const result = findEntryResult();
+      const result = findAction();
+      if (result.mode === 'ambiguous_link') return null;
+      if (result.mode === 'guarded') return null;
       if (result.mode === 'ambiguous') {
         if (!ambiguousLogged) {
           const snippets = (result.candidates || []).slice(0, 5).map(({ target }) =>
@@ -1141,12 +1215,47 @@
       return result.target;
     };
 
-    const scheduleClick = () => {
-      if (sessionStorage.getItem(guardKey)) {
-        log(`${label}: guard skip`);
+    const openCopiedUrlAfterLink = async () => {
+      await new Promise((resolve) => setTimeout(resolve, RAKUSTA_LINK_OPEN_DELAY_MS));
+
+      if (`${location.pathname}${location.search}` !== phaseUrl) {
+        info(`${label}: route changed after link click. skip opening copied URL.`);
         return;
       }
 
+      let clipboardText = '';
+      try {
+        clipboardText = await navigator.clipboard.readText();
+      } catch (e) {
+        warn(`${label}: clipboard read failed. open the copied URL manually.`, e);
+        state.phase = `${label}:link_clipboard_failed`;
+        return;
+      }
+
+      // The copy may land a moment after the click. Start reading
+      // immediately (0s wait), then retry briefly until a URL appears.
+      let match = (clipboardText || '').match(/https?:\/\/[^\s]+/);
+      for (let i = 0; !match && i < RAKUSTA_LINK_CLIPBOARD_MAX_RETRIES; i++) {
+        await new Promise((resolve) => setTimeout(resolve, RAKUSTA_LINK_CLIPBOARD_RETRY_MS));
+        try {
+          clipboardText = await navigator.clipboard.readText();
+        } catch (e) {
+          break;
+        }
+        match = (clipboardText || '').match(/https?:\/\/[^\s]+/);
+      }
+      if (!match) {
+        warn(`${label}: no URL found in clipboard. skip opening.`);
+        state.phase = `${label}:link_no_url`;
+        return;
+      }
+
+      info(`${label}: opening copied URL`, { url: match[0] });
+      state.phase = `${label}:link_open_url`;
+      location.assign(match[0]);
+    };
+
+    const scheduleClick = () => {
       const found = findFn();
       if (!found) {
         info(`${label}: target not found at scheduling time`);
@@ -1160,9 +1269,20 @@
           return;
         }
 
-        const result = findEntryResult();
+        const result = findAction();
         if (!result.target) {
           info(`${label}: target disappeared before click.`);
+          return;
+        }
+
+        if (result.kind === 'link') {
+          sessionStorage.setItem(linkGuardKey, Date.now().toString());
+          state.phase = `${label}:link_click`;
+          clickWithFallback(result.target).then((ok) => {
+            info(`${label}: "リンクを開く" clicked first. success=${ok}`);
+            state.phase = `${label}:link_done`;
+            if (ok) openCopiedUrlAfterLink();
+          });
           return;
         }
 
